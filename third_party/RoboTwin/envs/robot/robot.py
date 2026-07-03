@@ -47,6 +47,8 @@ class Robot:
         self.left_gripper_stiffness = left_embodiment_args.get("gripper_stiffness", 1000)
         self.left_gripper_damping = left_embodiment_args.get("gripper_damping", 200)
         self.left_planner_type = left_embodiment_args.get("planner", "mplib_RRT")
+        self.left_planner = None
+        self.right_planner = None
         self.left_move_group = left_embodiment_args["move_group"][0]
         self.left_ee_name = left_embodiment_args["ee_joints"][0]
         self.left_arm_joints_name = left_embodiment_args["arm_joints_name"][0]
