@@ -591,7 +591,18 @@ class Wan22Trainer:
 
         state_path = os.path.join(self.state_dir, step_tag)
         ensure_dir(state_path)
-        self.accelerator.save_state(output_dir=state_path)
+
+        # DeepSpeed ZeRO save_state hangs during optimizer state gather.
+        # Skip it: weights are already saved above, trainer state is saved below.
+        from accelerate.state import DistributedType
+        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+            logger.info(
+                "Skipping DeepSpeed save_state (weights already saved); "
+                "saving trainer state only."
+            )
+        else:
+            self.accelerator.save_state(output_dir=state_path)
+
         if self.accelerator.is_main_process:
             self._save_trainer_state(state_path)
         self.accelerator.wait_for_everyone()

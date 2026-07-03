@@ -9,24 +9,57 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 
 def parse_log(log_file):
-    """Parse training log and return step/loss arrays."""
+    """Parse training log and return step/loss arrays.
+
+    Handles both log formats:
+      - step=10/21700 loss=1.7144        (all on one line, steps < 100)
+      - step=100/21700                   (loss on next line, steps >= 100)
+        loss=0.4896 loss_action=0.2559
+        loss_video=0.2337 lr=9.30e-06
+    """
     steps, total, action, video = [], [], [], []
     with open(log_file) as f:
         lines = f.readlines()
+    seen = set()
     for i, line in enumerate(lines):
-        m = re.search(r"step=(\d+)/\d+\s+loss=([\d.]+)", line)
-        if m:
-            step = int(m.group(1))
-            t = float(m.group(2))
-            # loss_action/loss_video may be on same line or next line
-            am = re.search(r"loss_action=([\d.]+)\s+loss_video=([\d.]+)", line)
-            if not am and i + 1 < len(lines):
-                am = re.search(r"loss_action=([\d.]+)\s+loss_video=([\d.]+)", lines[i + 1])
-            if am and step not in set(steps):
-                steps.append(step)
-                total.append(t)
-                action.append(float(am.group(1)))
-                video.append(float(am.group(2)))
+        sm = re.search(r"step=(\d+)/(\d+)", line)
+        if not sm:
+            continue
+        step = int(sm.group(1))
+        if step in seen:
+            continue
+
+        # Search for loss= on same line or nearby lines
+        t = None
+        for j in range(i, min(i + 5, len(lines))):
+            lm = re.search(r"\bloss=([\d.]+)", lines[j])
+            if lm:
+                t = float(lm.group(1))
+                break
+        if t is None:
+            continue
+
+        # Search for loss_action and loss_video across nearby lines
+        # (they may be on the same or different lines, depending on format)
+        av = None
+        avv = None
+        for j in range(i, min(i + 5, len(lines))):
+            m = re.search(r"loss_action=([\d.]+)", lines[j])
+            if m:
+                av = float(m.group(1))
+            m = re.search(r"loss_video=([\d.]+)", lines[j])
+            if m:
+                avv = float(m.group(1))
+            if av is not None and avv is not None:
+                break
+        if av is None or avv is None:
+            continue
+
+        seen.add(step)
+        steps.append(step)
+        total.append(t)
+        action.append(av)
+        video.append(avv)
     return steps, total, action, video
 
 
