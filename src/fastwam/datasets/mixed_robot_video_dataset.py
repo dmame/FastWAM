@@ -1,0 +1,451 @@
+"""
+Mixed-merge RobotVideoDataset that supports different camera key names across datasets.
+
+Each sub-dataset group has its own camera key mapping, allowing LIBERO data
+(keys: ``observation.images.image``, ``observation.images.wrist_image``) and custom
+Franka data (keys: ``observation.images.side_1``, ``observation.images.wrist``) to
+coexist in a single training set.
+"""
+
+import os
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+import torch
+import torchvision.transforms.functional as transforms_F
+from hydra.utils import instantiate
+from omegaconf import DictConfig, OmegaConf
+
+from fastwam.datasets.lerobot.base_lerobot_dataset import BaseLerobotDataset
+from fastwam.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor
+from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT, RobotVideoDataset
+from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_json, save_dataset_stats_to_json
+from fastwam.datasets.dataset_utils import ResizeSmallestSideAspectPreserving, CenterCrop, Normalize
+from fastwam.utils import misc, pytorch_utils
+from fastwam.utils.logging_config import get_logger
+from accelerate import PartialState
+
+logger = get_logger(__name__)
+
+
+class MixedRobotVideoDataset(torch.utils.data.Dataset):
+    """A :class:`RobotVideoDataset`-compatible dataset that merges multiple data sources
+    with *different* camera key names.
+
+    Each entry in ``dataset_groups`` may specify an optional ``camera_mapping`` dict that
+    translates the dataset's native camera LeRobot keys to the **canonical** image keys
+    used in ``shape_meta``.  When ``camera_mapping`` is omitted the default LIBERO
+    mapping (``image`` ↔ ``observation.images.image``, ``wrist_image`` ↔
+    ``observation.images.wrist_image``) is used.
+
+    Parameters
+    ----------
+    dataset_groups:
+        A list of dicts.  Each dict contains:
+
+        - ``dirs``: a list of LeRobot dataset root directories.
+        - ``camera_mapping`` (optional): ``{canonical_key: lerobot_key}``.
+
+    All other constructor arguments are forwarded identically to
+    :class:`RobotVideoDataset`.
+    """
+
+    def __init__(
+        self,
+        dataset_groups: List[Dict],
+        shape_meta,
+        num_frames: int = 33,
+        video_size: List[int] = [224, 448],
+        camera_key=None,
+        processor=None,
+        text_embedding_cache_dir: Optional[str] = None,
+        context_len: int = 128,
+        pretrained_norm_stats=None,
+        val_set_proportion: float = 0.05,
+        is_training_set: bool = False,
+        global_sample_stride: int = 1,
+        action_video_freq_ratio: int = 1,
+        skip_padding_as_possible: bool = False,
+        max_padding_retry: int = 3,
+        concat_multi_camera: str = "horizontal",
+        override_instruction: Optional[str] = None,
+    ):
+        super().__init__()
+        self.num_frames = num_frames
+        self.action_video_freq_ratio = action_video_freq_ratio
+
+        assert (num_frames - 1) % self.action_video_freq_ratio == 0
+        assert ((num_frames - 1) // self.action_video_freq_ratio) % 4 == 0
+        self.video_sample_indices = list(range(0, num_frames, self.action_video_freq_ratio))
+
+        self.camera_key = camera_key
+        self.video_size = video_size
+        self.text_embedding_cache_dir = text_embedding_cache_dir
+        self.context_len = context_len
+        self.skip_padding_as_possible = skip_padding_as_possible
+        self.max_padding_retry = max_padding_retry
+        self.concat_multi_camera = concat_multi_camera
+        self.override_instruction = override_instruction
+
+        self.resize_transform = ResizeSmallestSideAspectPreserving(
+            args={"img_w": self.video_size[1], "img_h": self.video_size[0]},
+        )
+        self.crop_transform = CenterCrop(
+            args={"img_w": self.video_size[1], "img_h": self.video_size[0]},
+        )
+        self.normalize_transform = Normalize(args={"mean": 0.5, "std": 0.5})
+
+        # --- build sub-datasets (one BaseLerobotDataset per group) ---
+        resolved_shape_meta = OmegaConf.to_container(shape_meta, resolve=True)
+        self.sub_datasets: List[BaseLerobotDataset] = []
+
+        for group in dataset_groups:
+            dirs = group["dirs"]
+            cm = group.get("camera_mapping", None)
+            if cm is None:
+                # Default LIBERO mapping
+                cm = {
+                    "image": "observation.images.image",
+                    "wrist_image": "observation.images.wrist_image",
+                }
+
+            # Build per-group shape_meta with camera mapping applied post-init
+            ds = _create_base_lerobot_dataset(
+                dirs=dirs,
+                resolved_shape_meta=resolved_shape_meta,
+                camera_mapping=cm,
+                num_frames=num_frames,
+                val_set_proportion=val_set_proportion,
+                is_training_set=is_training_set,
+                global_sample_stride=global_sample_stride,
+            )
+            ds._set_return_images(True)
+            self.sub_datasets.append(ds)
+
+        # --- processor & normalization ---
+        self.concatenated = torch.utils.data.ConcatDataset(self.sub_datasets)
+        # Expose lerobot_dataset for processor init / stats compatibility
+        self.lerobot_dataset = self.sub_datasets[0]
+
+        if processor is not None:
+            if isinstance(processor, DictConfig):
+                processor = instantiate(processor)
+            if not pretrained_norm_stats:
+                if not is_training_set:
+                    raise ValueError(
+                        "pretrained_norm_stats must be provided for validation/test sets."
+                    )
+                if PartialState().is_main_process:
+                    logger.info("Calculating dataset stats for normalization...")
+                    dataset_stats = _compute_concat_stats(self.sub_datasets, processor)
+                    work_dir = misc.get_work_dir()
+                    save_dataset_stats_to_json(dataset_stats, os.path.join(work_dir, "dataset_stats.json"))
+                else:
+                    dataset_stats = None
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    obj_list = [dataset_stats]
+                    torch.distributed.broadcast_object_list(obj_list, src=0)
+                    dataset_stats = obj_list[0]
+            else:
+                dataset_stats = load_dataset_stats_from_json(pretrained_norm_stats)
+                logger.info(f"Using dataset stats: {pretrained_norm_stats}")
+                if PartialState().is_main_process:
+                    work_dir = misc.get_work_dir()
+                    save_dataset_stats_to_json(dataset_stats, os.path.join(work_dir, "dataset_stats.json"))
+
+            processor.set_normalizer_from_stats(dataset_stats)
+            for ds in self.sub_datasets:
+                ds.set_processor(processor)
+
+    def __len__(self):
+        return len(self.concatenated)
+
+    def __getitem__(self, idx):
+        # Delegate to the concatenated dataset but with video processing
+        sample_idx = idx
+        sample = None
+        for attempt in range(self.max_padding_retry + 1):
+            sample = self.concatenated[sample_idx]
+            if not self.skip_padding_as_possible:
+                break
+            action_is_pad = sample["action_is_pad"]
+            image_is_pad = sample["image_is_pad"]
+            proprio_is_pad = sample["proprio_is_pad"]
+            has_pad = False
+            if bool(action_is_pad.any().item()):
+                has_pad = True
+            if bool(image_is_pad.any().item()):
+                has_pad = True
+            if bool(proprio_is_pad.any().item()):
+                has_pad = True
+            if not has_pad or attempt >= self.max_padding_retry:
+                break
+            sample_idx = np.random.randint(len(self.concatenated))
+
+        return self._process_sample(sample)
+
+    def _process_sample(self, sample):
+        """Apply video post-processing identical to RobotVideoDataset._get()."""
+        image_is_pad = sample["image_is_pad"]
+
+        # Get images from raw sample (pre-processor format) or pixel_values (post-processor)
+        if "pixel_values" in sample:
+            video = sample["pixel_values"]  # [T, C, H, W] or [num_cameras, T, C, H, W]
+        else:
+            # Raw format: images dict with keys like "image", "wrist_image"
+            images_dict = sample["images"]
+            image_keys = sorted(images_dict.keys())
+            video = torch.stack([images_dict[k] for k in image_keys], dim=0)  # [num_cam, T, C, H, W]
+        num_cameras = 1
+        if video.ndim == 5:
+            video = video[:, self.video_sample_indices, :, :, :]
+            num_cameras, T_video, C, H, W = video.shape
+        else:
+            assert video.ndim == 4
+            video = video[self.video_sample_indices, :, :, :]
+            T_video, C, H, W = video.shape
+        image_is_pad = image_is_pad[self.video_sample_indices]
+
+        video = video.view(num_cameras, T_video, C, H, W)
+        if self.concat_multi_camera == "robotwin":
+            if num_cameras != 3:
+                raise ValueError(f"robotwin requires 3 cameras, got {num_cameras}")
+            cam_top = transforms_F.resize(video[0], size=[256, 320], interpolation=transforms_F.InterpolationMode.BILINEAR, antialias=True)
+            cam_left = transforms_F.resize(video[1], size=[128, 160], interpolation=transforms_F.InterpolationMode.BILINEAR, antialias=True)
+            cam_right = transforms_F.resize(video[2], size=[128, 160], interpolation=transforms_F.InterpolationMode.BILINEAR, antialias=True)
+            bottom = torch.cat([cam_left, cam_right], dim=-1)
+            video = torch.cat([cam_top, bottom], dim=-2)
+        elif num_cameras > 1:
+            if self.concat_multi_camera == "horizontal":
+                video = torch.cat([video[i] for i in range(num_cameras)], dim=-1)
+            elif self.concat_multi_camera == "vertical":
+                video = torch.cat([video[i] for i in range(num_cameras)], dim=-2)
+            else:
+                raise ValueError(f"Invalid concat_multi_camera: {self.concat_multi_camera}")
+        else:
+            video = video.squeeze(0)
+
+        video = self.resize_transform(video)
+        video = self.crop_transform(video)
+        video = self.normalize_transform(video)
+        video = video.permute(1, 0, 2, 3)  # [C, T_video, H, W]
+
+        action = sample["action"]
+        proprio = sample.get("proprio", sample.get("state", None))
+        if proprio is None:
+            raise KeyError("Sample must contain either 'proprio' or 'state' key")
+
+        # Handle raw format where action/proprio are dicts
+        if isinstance(action, dict):
+            action = action[list(action.keys())[0]]
+        if isinstance(proprio, dict):
+            proprio = proprio[list(proprio.keys())[0]]
+        proprio = proprio[:-1, :]  # align to action horizon (T-1)
+
+        if video.shape[1] <= 1:
+            raise ValueError("video must have at least 2 frames")
+        if action.shape[0] % (video.shape[1] - 1) != 0:
+            raise ValueError("action horizon must be divisible by video transitions")
+
+        task = sample.get("instruction", sample.get("task", ""))
+        if isinstance(task, (list, tuple)):
+            task = str(task[0]) if len(task) > 0 else ""
+        task = str(task)
+        if self.override_instruction is not None:
+            task = self.override_instruction
+        instruction = DEFAULT_PROMPT.format(task=task)
+
+        context, context_mask = self._get_cached_text_context(instruction)
+        context[~context_mask] = 0.0
+        context_mask = torch.ones_like(context_mask)
+
+        return {
+            "video": video,
+            "action": action,
+            "proprio": proprio,
+            "prompt": instruction,
+            "context": context,
+            "context_mask": context_mask,
+            "image_is_pad": image_is_pad,
+            "action_is_pad": sample["action_is_pad"],
+            "proprio_is_pad": sample.get("proprio_is_pad", sample.get("state_is_pad", sample["action_is_pad"])),
+        }
+
+    def _get_cached_text_context(self, prompt: str):
+        if self.text_embedding_cache_dir is None:
+            raise ValueError("text_embedding_cache_dir is not set.")
+        import hashlib
+        cache_dir = self.text_embedding_cache_dir
+        os.makedirs(cache_dir, exist_ok=True)
+        hashed = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        cache_path = os.path.join(cache_dir, f"{hashed}.t5_len{self.context_len}.wan22ti2v5b.pt")
+        if not os.path.exists(cache_path):
+            raise FileNotFoundError(
+                f"Missing text embedding cache: {cache_path}. "
+                "Run scripts/precompute_text_embeds.py first."
+            )
+        payload = torch.load(cache_path, map_location="cpu")
+        context = payload["context"]
+        context_mask = payload["mask"].bool()
+        return context, context_mask
+
+
+def _create_base_lerobot_dataset(
+    dirs: List[str],
+    resolved_shape_meta: dict,
+    camera_mapping: dict,
+    num_frames: int,
+    val_set_proportion: float,
+    is_training_set: bool,
+    global_sample_stride: int,
+) -> BaseLerobotDataset:
+    """Create a BaseLerobotDataset with camera-key remapping.
+
+    Strategy:
+    1. Temporarily rename canonical image keys in shape_meta to the actual
+       LeRobot camera keys so that MultiLeRobotDataset can query the parquet/files.
+    2. Create the dataset.
+    3. Restore canonical keys in image_meta so the processor sees the expected names.
+    """
+    import copy
+
+    # Build a shape_meta with actual camera keys for MultiLeRobotDataset
+    actual_sm = copy.deepcopy(resolved_shape_meta)
+    canonical_to_actual = {}
+    for img in actual_sm["images"]:
+        canonical = img["key"]
+        actual_key = camera_mapping.get(canonical)
+        if actual_key is not None:
+            # Extract the short key after "observation.images."
+            short_key = actual_key.split("observation.images.")[-1] if "observation.images." in actual_key else actual_key
+            img["key"] = short_key
+            canonical_to_actual[canonical] = actual_key
+
+    ds = BaseLerobotDataset(
+        dataset_dirs=dirs,
+        shape_meta=actual_sm,
+        obs_size=num_frames,
+        action_size=num_frames - 1,
+        val_set_proportion=val_set_proportion,
+        is_training_set=is_training_set,
+        global_sample_stride=global_sample_stride,
+    )
+
+    # Restore canonical keys in image_meta for downstream processor compatibility
+    for img_meta in ds.image_meta:
+        current_key = img_meta["key"]
+        # Find which canonical this maps to
+        for canonical, actual in canonical_to_actual.items():
+            short_actual = actual.split("observation.images.")[-1] if "observation.images." in actual else actual
+            if current_key == short_actual:
+                img_meta["key"] = canonical
+                # lerobot_key should stay as the actual key for getitem lookups
+                break
+
+    return ds
+
+
+def _compute_concat_stats(sub_datasets: List[BaseLerobotDataset], processor) -> dict:
+    """Compute dataset statistics across all sub-datasets."""
+    from collections import defaultdict
+    from tqdm import tqdm
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    state_min = defaultdict(list)
+    state_max = defaultdict(list)
+    state_mean = defaultdict(list)
+    state_var = defaultdict(list)
+    state_q01 = defaultdict(list)
+    state_q99 = defaultdict(list)
+    action_min = defaultdict(list)
+    action_max = defaultdict(list)
+    action_mean = defaultdict(list)
+    action_var = defaultdict(list)
+    action_q01 = defaultdict(list)
+    action_q99 = defaultdict(list)
+
+    total_episodes = 0
+    total_transition = 0
+
+    for ds in sub_datasets:
+        episodes_num = ds.multi_dataset.num_episodes
+        total_episodes += episodes_num
+        total_transition += ds.multi_dataset.num_frames
+
+        def process_episode(ep_idx):
+            return ds._get_episode_data(ep_idx)
+
+        with ThreadPoolExecutor() as executor:
+            futures = [executor.submit(process_episode, n) for n in range(episodes_num)]
+            for future in tqdm(as_completed(futures), total=episodes_num, desc="Computing stats"):
+                batch = future.result()
+                batch = processor.action_state_transform(batch)
+                for meta in ds.state_meta:
+                    key = meta["key"]
+                    cur = batch["state"][key]
+                    state_min[key].append(cur.amin(0))
+                    state_max[key].append(cur.amax(0))
+                    state_mean[key].append(cur.mean(0))
+                    state_var[key].append(cur.var(0))
+                    state_q01[key].append(torch.quantile(cur, 0.01, dim=0))
+                    state_q99[key].append(torch.quantile(cur, 0.99, dim=0))
+                for meta in ds.action_meta:
+                    key = meta["key"]
+                    cur = batch["action"][key]
+                    action_min[key].append(cur.amin(0))
+                    action_max[key].append(cur.amax(0))
+                    action_mean[key].append(cur.mean(0))
+                    action_var[key].append(cur.var(0))
+                    action_q01[key].append(torch.quantile(cur, 0.01, dim=0))
+                    action_q99[key].append(torch.quantile(cur, 0.99, dim=0))
+
+    def _agg(means, vars_):
+        means = torch.stack(means)
+        vars_ = torch.stack(vars_)
+        stepwise_mean = means.mean(0)
+        stepwise_std = (vars_ + (means - stepwise_mean) ** 2).mean(0).sqrt()
+        global_mean = means.mean((0, 1))
+        global_std = (vars_ + (means - global_mean) ** 2).mean((0, 1)).sqrt()
+        return stepwise_mean, stepwise_std, global_mean, global_std
+
+    stats = {
+        "state": defaultdict(dict),
+        "action": defaultdict(dict),
+        "num_episodes": total_episodes,
+        "num_transition": total_transition,
+    }
+
+    for meta in sub_datasets[0].state_meta:
+        key = meta["key"]
+        stats["state"][key]["stepwise_min"] = torch.stack(state_min[key]).amin(0)
+        stats["state"][key]["stepwise_max"] = torch.stack(state_max[key]).amax(0)
+        stats["state"][key]["global_min"] = stats["state"][key]["stepwise_min"].amin(0)
+        stats["state"][key]["global_max"] = stats["state"][key]["stepwise_max"].amax(0)
+        stats["state"][key]["stepwise_q01"] = torch.stack(state_q01[key]).amin(0)
+        stats["state"][key]["stepwise_q99"] = torch.stack(state_q99[key]).amax(0)
+        stats["state"][key]["global_q01"] = stats["state"][key]["stepwise_q01"].amin(0)
+        stats["state"][key]["global_q99"] = stats["state"][key]["stepwise_q99"].amax(0)
+        sm, ss, gm, gs = _agg(state_mean[key], state_var[key])
+        stats["state"][key]["stepwise_mean"] = sm
+        stats["state"][key]["stepwise_std"] = ss
+        stats["state"][key]["global_mean"] = gm
+        stats["state"][key]["global_std"] = gs
+
+    for meta in sub_datasets[0].action_meta:
+        key = meta["key"]
+        stats["action"][key]["stepwise_min"] = torch.stack(action_min[key]).amin(0)
+        stats["action"][key]["stepwise_max"] = torch.stack(action_max[key]).amax(0)
+        stats["action"][key]["global_min"] = stats["action"][key]["stepwise_min"].amin(0)
+        stats["action"][key]["global_max"] = stats["action"][key]["stepwise_max"].amax(0)
+        stats["action"][key]["stepwise_q01"] = torch.stack(action_q01[key]).amin(0)
+        stats["action"][key]["stepwise_q99"] = torch.stack(action_q99[key]).amax(0)
+        stats["action"][key]["global_q01"] = stats["action"][key]["stepwise_q01"].amin(0)
+        stats["action"][key]["global_q99"] = stats["action"][key]["stepwise_q99"].amax(0)
+        sm, ss, gm, gs = _agg(action_mean[key], action_var[key])
+        stats["action"][key]["stepwise_mean"] = sm
+        stats["action"][key]["stepwise_std"] = ss
+        stats["action"][key]["global_mean"] = gm
+        stats["action"][key]["global_std"] = gs
+
+    return stats
