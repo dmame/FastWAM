@@ -101,7 +101,17 @@ class MixedRobotVideoDataset(torch.utils.data.Dataset):
         self.sub_datasets: List[BaseLerobotDataset] = []
 
         for group in dataset_groups:
-            dirs = group["dirs"]
+            dirs = list(group.get("dirs", []))
+            task_list_file = group.get("task_list_file", None)
+            if task_list_file is not None:
+                base_dir = group.get("base_dir", "")
+                dirs_from_txt = _resolve_dirs_from_txt(str(task_list_file), base_dir=str(base_dir))
+                dirs.extend(dirs_from_txt)
+            if not dirs:
+                raise ValueError(
+                    "Each dataset_group must contain at least one valid path. "
+                    "Provide 'dirs' and/or 'task_list_file'."
+                )
             cm = group.get("camera_mapping", None)
             if cm is None:
                 # Default LIBERO mapping
@@ -290,6 +300,52 @@ class MixedRobotVideoDataset(torch.utils.data.Dataset):
         context_mask = payload["mask"].bool()
         return context, context_mask
 
+
+def _resolve_dirs_from_txt(task_list_file: str, base_dir: str = "") -> List[str]:
+    """Parse a task-list txt file and return valid LeRobot directory paths.
+
+    Expected format (pipe-separated):
+        scene|variant|task|target|lerobot_path|episodes
+
+    Only lines containing ``lerobot|`` are parsed (headers / comments are skipped).
+    The ``lerobot_path`` field is expected to be relative to ``base_dir`` (which
+    defaults to the directory containing ``task_list_file``).
+
+    Returns only paths whose ``meta/info.json`` actually exists.
+    """
+    task_list_path = Path(task_list_file).expanduser()
+    if not task_list_path.exists():
+        raise FileNotFoundError(f"Task list file not found: {task_list_path}")
+
+    resolved_base = Path(base_dir).expanduser() if base_dir else task_list_path.parent
+    valid_paths: List[str] = []
+    seen: set[str] = set()
+
+    with task_list_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or "lerobot|" not in line:
+                continue
+            parts = line.split("|")
+            if len(parts) < 5:
+                continue
+            rel_path = parts[4].strip()
+            full = (resolved_base / rel_path).resolve()
+            info_file = full / "meta" / "info.json"
+            if not info_file.exists():
+                logger.warning(f"Skipping non-existent lerobot path: {full}")
+                continue
+            path_str = str(full)
+            if path_str not in seen:
+                seen.add(path_str)
+                valid_paths.append(path_str)
+
+    if not valid_paths:
+        raise RuntimeError(f"No valid LeRobot directories found in {task_list_path}")
+    logger.info(
+        "Resolved %d unique valid LeRobot paths from %s", len(valid_paths), task_list_path
+    )
+    return valid_paths
 
 def _create_base_lerobot_dataset(
     dirs: List[str],

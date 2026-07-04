@@ -62,10 +62,15 @@ class Wan22Trainer:
             step_scheduler_with_optimizer=False,
         )
         
+        deepspeed_plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+        zero_stage = "none"
+        if deepspeed_plugin is not None and deepspeed_plugin.deepspeed_config is not None:
+            zero_stage = deepspeed_plugin.deepspeed_config.get("zero_optimization", {}).get("stage", "unknown")
+
         logger.info(
             "Accelerate training: distributed_type=%s zero_stage=%s world_size=%d process_index=%d cfg_mixed_precision=%s accelerator_mixed_precision=%s grad_accum=%d grad_clip=%.4f",
             self.accelerator.distributed_type,
-            self.accelerator.state.deepspeed_plugin.deepspeed_config.get("zero_optimization", {}).get("stage", "unknown"),
+            zero_stage,
             self.accelerator.num_processes,
             self.accelerator.process_index,
             self.mixed_precision,
@@ -274,13 +279,27 @@ class Wan22Trainer:
         if not resume_path.exists():
             raise FileNotFoundError(f"Resume checkpoint not found: {resume}")
         logger.info("Loading weight checkpoint only: %s", resume)
-        self.accelerator.unwrap_model(self.model).load_checkpoint(str(resume_path), optimizer=None)
+        self._safe_unwrap().load_checkpoint(str(resume_path), optimizer=None)
         logger.warning("Loaded .pt weights only; optimizer/scheduler/step were not restored under ZeRO2.")
+
+    def _safe_unwrap(self, model=None):
+        """Unwrap the model, falling back to the raw model if deepspeed/ddp not used."""
+        if model is None:
+            model = self.model
+        try:
+            return self.accelerator.unwrap_model(model)
+        except Exception:
+            return model
 
     def _set_dit_only_train_mode(self):
         # Match DiffSynth's freeze_except("dit"): only DiT stays trainable/in-train-mode.
         logger.info("Setting DiT to train mode and freezing other model components.")
-        model = self.accelerator.unwrap_model(self.model)
+        # For single-GPU training without distribution wrappers, unwrap_model is a no-op
+        # but may trigger deepspeed import. Skip it when not needed.
+        try:
+            model = self._safe_unwrap()
+        except Exception:
+            model = self.model
         self._apply_dit_only_train_mode(model)
 
     @staticmethod
@@ -378,7 +397,7 @@ class Wan22Trainer:
         if self.val_dataset is None:
             return None
 
-        model = self.accelerator.unwrap_model(self.model)
+        model = self._safe_unwrap()
         was_dit_training = model.dit.training
         model.eval()
 
@@ -565,7 +584,7 @@ class Wan22Trainer:
         return result
 
     def _save_weights_checkpoint(self, step_tag: str):
-        model = self.accelerator.unwrap_model(self.model)
+        model = self._safe_unwrap()
         ckpt_path = os.path.join(self.weights_dir, f"{step_tag}.pt")
         model.save_checkpoint(ckpt_path, optimizer=None, step=self.global_step)
         return ckpt_path
@@ -646,7 +665,7 @@ class Wan22Trainer:
     def train(self):
         self._set_dit_only_train_mode()
 
-        unwrapped_model = self.accelerator.unwrap_model(self.model)
+        unwrapped_model = self._safe_unwrap()
 
         if self.max_steps is None:
             raise ValueError("`max_steps` must be set before entering the while-step training loop.")
@@ -668,7 +687,7 @@ class Wan22Trainer:
                 continue
 
             with self.accelerator.accumulate(self.model):
-                train_model = self.model if hasattr(self.model, "training_loss") else self.accelerator.unwrap_model(self.model)
+                train_model = self.model if hasattr(self.model, "training_loss") else self._safe_unwrap()
 
                 with self.accelerator.autocast():
                     loss, loss_dict = train_model.training_loss(sample)
