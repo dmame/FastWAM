@@ -277,11 +277,6 @@ except Exception as e:
 
 
 
-# Stub class when curobo is not installed
-class CuroboPlanner:
-    def __init__(self, *args, **kwargs):
-        raise ImportError("curobo not installed. See https://github.com/NVlabs/curobo")
-
 # ********************** MplibPlanner **********************
 class MplibPlanner:
     # links=None, joints=None
