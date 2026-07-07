@@ -1,15 +1,15 @@
 train:
   _target_: fastwam.datasets.mixed_robot_video_dataset.MixedRobotVideoDataset
   dataset_groups:
-    # Group 1: LIBERO data (uncomment when downloaded)
-    # - dirs:
-    #     - ./data/libero_mujoco3.3.2/libero_spatial_no_noops_lerobot
-    #     - ./data/libero_mujoco3.3.2/libero_object_no_noops_lerobot
-    #     - ./data/libero_mujoco3.3.2/libero_goal_no_noops_lerobot
-    #     - ./data/libero_mujoco3.3.2/libero_10_no_noops_lerobot
+    # Group 1: LIBERO data
+    - dirs:
+        - ./data/libero_mujoco3.3.2/libero_spatial_no_noops_lerobot
+        - ./data/libero_mujoco3.3.2/libero_object_no_noops_lerobot
+        - ./data/libero_mujoco3.3.2/libero_goal_no_noops_lerobot
+        - ./data/libero_mujoco3.3.2/libero_10_no_noops_lerobot
 
     # Group 2: Custom Franka data (read from txt file)
-    - task_list_file: /home/danjiao/Documents/simulation_3d_assets/output_dataset/success_20260702_114151.txt
+    - task_list_file: /personal/danjiao/WAM_models/GenPolicy_bkup/output/episodes_20260704_140139.txt
       camera_mapping:
         image: observation.images.side_1
         wrist_image: observation.images.wrist

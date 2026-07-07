@@ -494,6 +494,14 @@ class LeRobotDataset(torch.utils.data.Dataset):
         except (AssertionError, FileNotFoundError, NotADirectoryError):
             # self.revision = get_safe_version(self.repo_id, self.revision)
             self.revision = CODEBASE_VERSION
+            if str(self.root).startswith("/"):
+                # Local dataset with missing files -- list them instead of trying to download
+                missing = [fpath for fpath in self.get_episodes_file_paths() if not (self.root / fpath).is_file()]
+                raise FileNotFoundError(
+                    f"Local dataset at {self.root} is missing {len(missing)} file(s). "
+                    f"First 5 missing: {missing[:5]}. "
+                    f"Cannot download because repo_id is a local path, not a HuggingFace repo."
+                )
             self.download_episodes(download_videos)
             self.hf_dataset = self.load_hf_dataset()
 

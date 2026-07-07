@@ -60,6 +60,8 @@ def _iter_dataset_nodes(node: Any, path: str = "data"):
     if isinstance(node, DictConfig):
         if "dataset_dirs" in node and node.get("dataset_dirs") is not None:
             yield path, node
+        elif "dataset_groups" in node and node.get("dataset_groups") is not None:
+            yield path, node
         for key, value in node.items():
             yield from _iter_dataset_nodes(value, f"{path}.{key}")
     elif isinstance(node, ListConfig):
@@ -68,12 +70,32 @@ def _iter_dataset_nodes(node: Any, path: str = "data"):
 
 
 def _collect_dataset_settings(data_cfg: DictConfig):
+    from fastwam.datasets.mixed_robot_video_dataset import _resolve_dirs_from_txt
+
     dataset_dirs: list[str] = []
     cache_dirs: list[Path] = []
     context_lens = set()
 
     for node_path, node in _iter_dataset_nodes(data_cfg, path="data"):
         raw_dirs = node.get("dataset_dirs")
+
+        # Handle dataset_groups format (e.g., custom_mixed)
+        if raw_dirs is None:
+            groups = node.get("dataset_groups")
+            if groups is not None:
+                raw_dirs = []
+                for group in groups:
+                    dirs = list(group.get("dirs", []))
+                    task_list_file = group.get("task_list_file", None)
+                    if task_list_file is not None:
+                        base_dir = group.get("base_dir", "")
+                        dirs_from_txt = _resolve_dirs_from_txt(str(task_list_file), base_dir=str(base_dir))
+                        dirs.extend(dirs_from_txt)
+                    raw_dirs.extend(dirs)
+                if not raw_dirs:
+                    continue
+            else:
+                continue
         if raw_dirs is None:
             continue
 
@@ -81,7 +103,7 @@ def _collect_dataset_settings(data_cfg: DictConfig):
         if cache_dir is None or not str(cache_dir).strip():
             raise ValueError(
                 f"Missing `text_embedding_cache_dir` for dataset node `{node_path}` "
-                "(this node defines `dataset_dirs`)."
+                "(this node defines `dataset_dirs` and/or `dataset_groups`)."
             )
 
         for ds in raw_dirs:

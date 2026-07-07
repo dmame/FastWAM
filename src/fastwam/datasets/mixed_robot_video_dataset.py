@@ -304,12 +304,17 @@ class MixedRobotVideoDataset(torch.utils.data.Dataset):
 def _resolve_dirs_from_txt(task_list_file: str, base_dir: str = "") -> List[str]:
     """Parse a task-list txt file and return valid LeRobot directory paths.
 
-    Expected format (pipe-separated):
+    Supports both tab-separated and pipe-separated formats.
+
+    Tab-separated (header expected on first line):
+        index\ttask\trobot_name\ttarget\tlerobot_path
+
+    Pipe-separated:
         scene|variant|task|target|lerobot_path|episodes
 
-    Only lines containing ``lerobot|`` are parsed (headers / comments are skipped).
-    The ``lerobot_path`` field is expected to be relative to ``base_dir`` (which
-    defaults to the directory containing ``task_list_file``).
+    Only lines containing "/lerobot/" in a path-like field are parsed.
+    The ``lerobot_path`` field may be absolute or relative to ``base_dir``
+    (which defaults to the directory containing ``task_list_file``).
 
     Returns only paths whose ``meta/info.json`` actually exists.
     """
@@ -321,20 +326,94 @@ def _resolve_dirs_from_txt(task_list_file: str, base_dir: str = "") -> List[str]
     valid_paths: List[str] = []
     seen: set[str] = set()
 
+    # Auto-detect delimiter from first data line
+    delimiter = None
     with task_list_path.open("r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
-            if not line or "lerobot|" not in line:
+            if not line:
                 continue
-            parts = line.split("|")
-            if len(parts) < 5:
+            # Skip header line
+            low = line.lower()
+            if low.startswith("index") or low.startswith("scene"):
+                if "\t" in line:
+                    delimiter = "\t"
+                elif "|" in line:
+                    delimiter = "|"
                 continue
-            rel_path = parts[4].strip()
-            full = (resolved_base / rel_path).resolve()
+            if delimiter is None:
+                if "|" in line:
+                    delimiter = "|"
+                elif "\t" in line:
+                    delimiter = "\t"
+                else:
+                    continue
+            break
+
+    if delimiter is None:
+        delimiter = "\t"
+
+    with task_list_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            low = line.lower()
+            if low.startswith("index") or low.startswith("scene"):
+                continue
+
+            parts = line.split(delimiter)
+            if len(parts) < 2:
+                continue
+
+            # Find the column containing /lerobot/
+            rel_path = None
+            for part in parts:
+                part = part.strip()
+                if "lerobot" in part.lower() and "/" in part:
+                    rel_path = part
+                    break
+
+            if rel_path is None:
+                continue
+
+            # Handle both absolute and relative paths
+            full = Path(rel_path)
+            if not full.is_absolute():
+                full = (resolved_base / rel_path).resolve()
+            else:
+                full = full.resolve()
+
             info_file = full / "meta" / "info.json"
             if not info_file.exists():
                 logger.warning(f"Skipping non-existent lerobot path: {full}")
                 continue
+            
+            # Check if video files actually exist (skip datasets with empty video dirs)
+            video_missing = False
+            try:
+                import json
+                with open(info_file, 'r') as inf:
+                    info = json.load(inf)
+                video_keys = [k for k in info.get("features", {}) if k.startswith("observation.images")]
+                total_eps = info.get("total_episodes", 0)
+                chunks_size = info.get("chunks_size", 1000)
+                for vid_key in video_keys:
+                    for ep_idx in range(total_eps):
+                        chunk = ep_idx // chunks_size
+                        video_path = full / "videos" / f"chunk-{chunk:03d}" / vid_key / f"episode_{ep_idx:06d}.mp4"
+                        if not video_path.exists():
+                            logger.warning(f"Skipping dataset with missing video: {video_path}")
+                            video_missing = True
+                            break
+                    if video_missing:
+                        break
+            except Exception:
+                pass  # If we can't check, include the dataset
+            
+            if video_missing:
+                continue
+            
             path_str = str(full)
             if path_str not in seen:
                 seen.add(path_str)

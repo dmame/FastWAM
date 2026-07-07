@@ -113,6 +113,9 @@ def compute_episode_stats(episode_data: dict[str, list[str] | np.ndarray], featu
 def _assert_type_and_shape(stats_list: list[dict[str, dict]]):
     for i in range(len(stats_list)):
         for fkey in stats_list[i]:
+            # Add default 'count' if missing (backward compat with v2.0 stats.json)
+            if "count" not in stats_list[i][fkey]:
+                stats_list[i][fkey]["count"] = np.array([1])
             for k, v in stats_list[i][fkey].items():
                 if not isinstance(v, np.ndarray):
                     raise ValueError(
