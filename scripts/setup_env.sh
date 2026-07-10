@@ -20,7 +20,7 @@ echo "=== Step 3: CUDA 依赖（清华源最新版，兼容 torch 2.7.1） ==="
 pip install nvidia-cublas-cu12 nvidia-cuda-cupti-cu12 nvidia-cuda-nvrtc-cu12     nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 nvidia-cufft-cu12     nvidia-curand-cu12 nvidia-cusolver-cu12 nvidia-cusparse-cu12     nvidia-cusparselt-cu12 nvidia-nccl-cu12 nvidia-nvtx-cu12     nvidia-nvjitlink-cu12 nvidia-cufile-cu12 triton -i $MIRROR
 
 echo "=== Step 4: fastwam 及其依赖 ==="
-cd /personal/danjiao/WAM_models/FastWAM
+cd /mnt/auwomo-data/danjiao/WAM_models/FastWAM
 pip install --no-deps -e .
 
 echo "=== Step 5: 安装运行时依赖（精确版本，避免兼容性问题） ==="

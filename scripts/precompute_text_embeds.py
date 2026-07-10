@@ -89,8 +89,13 @@ def _collect_dataset_settings(data_cfg: DictConfig):
                     task_list_file = group.get("task_list_file", None)
                     if task_list_file is not None:
                         base_dir = group.get("base_dir", "")
-                        dirs_from_txt = _resolve_dirs_from_txt(str(task_list_file), base_dir=str(base_dir))
-                        dirs.extend(dirs_from_txt)
+                        if isinstance(task_list_file, (list, ListConfig)):
+                            for tlf in task_list_file:
+                                dirs_from_txt = _resolve_dirs_from_txt(str(tlf), base_dir=str(base_dir))
+                                dirs.extend(dirs_from_txt)
+                        else:
+                            dirs_from_txt = _resolve_dirs_from_txt(str(task_list_file), base_dir=str(base_dir))
+                            dirs.extend(dirs_from_txt)
                     raw_dirs.extend(dirs)
                 if not raw_dirs:
                     continue

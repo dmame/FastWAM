@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import torchvision.transforms.functional as transforms_F
 from hydra.utils import instantiate
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from fastwam.datasets.lerobot.base_lerobot_dataset import BaseLerobotDataset
 from fastwam.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor
@@ -105,8 +105,13 @@ class MixedRobotVideoDataset(torch.utils.data.Dataset):
             task_list_file = group.get("task_list_file", None)
             if task_list_file is not None:
                 base_dir = group.get("base_dir", "")
-                dirs_from_txt = _resolve_dirs_from_txt(str(task_list_file), base_dir=str(base_dir))
-                dirs.extend(dirs_from_txt)
+                if isinstance(task_list_file, (list, ListConfig)):
+                    for tlf in task_list_file:
+                        dirs_from_txt = _resolve_dirs_from_txt(str(tlf), base_dir=str(base_dir))
+                        dirs.extend(dirs_from_txt)
+                else:
+                    dirs_from_txt = _resolve_dirs_from_txt(str(task_list_file), base_dir=str(base_dir))
+                    dirs.extend(dirs_from_txt)
             if not dirs:
                 raise ValueError(
                     "Each dataset_group must contain at least one valid path. "
@@ -326,6 +331,70 @@ def _resolve_dirs_from_txt(task_list_file: str, base_dir: str = "") -> List[str]
     valid_paths: List[str] = []
     seen: set[str] = set()
 
+    def _fix_path(p: str) -> str:
+        p = p.replace("/personal/danjiao/", "/mnt/auwomo-data/danjiao/")
+        p = p.replace("_new_output/", "_output/")
+        return p
+
+    # Detect space-delimited summary_table format (no tabs/pipes, has "lerobot_path" header)
+    with task_list_path.open("r", encoding="utf-8") as _f:
+        _head = _f.read(2048)
+    if "lerobot_path" in _head and "\t" not in _head and "|" not in _head:
+        for line in _head.splitlines() + _f.read().splitlines() if False else []:
+            pass  # read all
+        # Re-read to process all lines
+        with task_list_path.open("r", encoding="utf-8") as _f:
+            _all = _f.read()
+        for line in _all.splitlines():
+            s = line.strip()
+            if not s or s.startswith("=") or s.startswith("-") or "TOTAL" in s:
+                continue
+            if "lerobot_path" in s.lower() and not s.startswith("/"):
+                continue
+            parts = s.split()
+            if not parts:
+                continue
+            cand = parts[-1]
+            if not cand.startswith("/"):
+                continue
+            rel_path = _fix_path(cand)
+            full = Path(rel_path).resolve()
+            info_file = full / "meta" / "info.json"
+            if not info_file.exists():
+                logger.warning(f"Skipping non-existent lerobot path: {full}")
+                continue
+            # Check for missing video files
+            video_missing = False
+            try:
+                import json
+                with open(info_file, "r") as inf:
+                    info = json.load(inf)
+                video_keys = [k for k in info.get("features", {}) if k.startswith("observation.images")]
+                total_eps = info.get("total_episodes", 0)
+                chunks_size = info.get("chunks_size", 1000)
+                for vid_key in video_keys:
+                    for ep_idx in range(total_eps):
+                        chunk = ep_idx // chunks_size
+                        video_path = full / "videos" / f"chunk-{chunk:03d}" / vid_key / f"episode_{ep_idx:06d}.mp4"
+                        if not video_path.exists():
+                            logger.warning(f"Skipping dataset with missing video: {video_path}")
+                            video_missing = True
+                            break
+                    if video_missing:
+                        break
+            except Exception:
+                pass
+            if video_missing:
+                continue
+            path_str = str(full)
+            if path_str not in seen:
+                seen.add(path_str)
+                valid_paths.append(path_str)
+        if not valid_paths:
+            raise RuntimeError(f"No valid LeRobot directories found in {task_list_path}")
+        logger.info("Resolved %d unique valid LeRobot paths from %s", len(valid_paths), task_list_path)
+        return valid_paths
+
     # Auto-detect delimiter from first data line
     delimiter = None
     with task_list_path.open("r", encoding="utf-8") as f:
@@ -377,6 +446,8 @@ def _resolve_dirs_from_txt(task_list_file: str, base_dir: str = "") -> List[str]
             if rel_path is None:
                 continue
 
+            # Apply path fixup
+            rel_path = _fix_path(rel_path)
             # Handle both absolute and relative paths
             full = Path(rel_path)
             if not full.is_absolute():

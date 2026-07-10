@@ -214,7 +214,9 @@ class Wan22Trainer:
             raise TypeError("`train_dataset` must implement __len__ when `max_steps` is None.")
 
         num_processes = max(int(self.accelerator.num_processes), 1)
-        global_batch_size = max(self.batch_size * num_processes, 1)
+        num_nodes = int(os.environ.get("NNODES", "1"))
+        total_processes = num_processes * num_nodes
+        global_batch_size = max(self.batch_size * total_processes, 1)
         micro_steps_per_epoch = max(ceil(len(self.train_dataset) / global_batch_size), 1)
         opt_steps_per_epoch = max(
             ceil(micro_steps_per_epoch / self.gradient_accumulation_steps),
