@@ -12,6 +12,7 @@ train:
     - camera_mapping:
         image: observation.images.side_1
         wrist_image: observation.images.wrist
+      dynamic_side_camera: true
       task_list_file:
         - /mnt/auwomo-data/danjiao/data/SAGE-10k/scenes_sample100_extracted_usd_selected_output/summary_table.txt
         - /mnt/auwomo-data/danjiao/data/SAGE-10k/scenes_sample500_extracted_usd_selected_output/summary_table.txt

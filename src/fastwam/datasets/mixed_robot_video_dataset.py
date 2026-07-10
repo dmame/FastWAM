@@ -125,18 +125,44 @@ class MixedRobotVideoDataset(torch.utils.data.Dataset):
                     "wrist_image": "observation.images.wrist_image",
                 }
 
-            # Build per-group shape_meta with camera mapping applied post-init
-            ds = _create_base_lerobot_dataset(
-                dirs=dirs,
-                resolved_shape_meta=resolved_shape_meta,
-                camera_mapping=cm,
-                num_frames=num_frames,
-                val_set_proportion=val_set_proportion,
-                is_training_set=is_training_set,
-                global_sample_stride=global_sample_stride,
-            )
-            ds._set_return_images(True)
-            self.sub_datasets.append(ds)
+            dynamic_side_camera = group.get("dynamic_side_camera", False)
+            if dynamic_side_camera:
+                from collections import defaultdict
+                cam_to_dirs = defaultdict(list)
+                for d in dirs:
+                    import os
+                    info_path = os.path.join(d, "meta", "info.json")
+                    if os.path.exists(info_path):
+                        best_cam = _get_best_side_camera(info_path)
+                    else:
+                        best_cam = cm.get("image", "observation.images.side_1")
+                    cam_to_dirs[best_cam].append(d)
+                for cam_key, cam_dirs in cam_to_dirs.items():
+                    cam_cm = dict(cm)
+                    cam_cm["image"] = cam_key
+                    ds = _create_base_lerobot_dataset(
+                        dirs=cam_dirs,
+                        resolved_shape_meta=resolved_shape_meta,
+                        camera_mapping=cam_cm,
+                        num_frames=num_frames,
+                        val_set_proportion=val_set_proportion,
+                        is_training_set=is_training_set,
+                        global_sample_stride=global_sample_stride,
+                    )
+                    ds._set_return_images(True)
+                    self.sub_datasets.append(ds)
+            else:
+                ds = _create_base_lerobot_dataset(
+                    dirs=dirs,
+                    resolved_shape_meta=resolved_shape_meta,
+                    camera_mapping=cm,
+                    num_frames=num_frames,
+                    val_set_proportion=val_set_proportion,
+                    is_training_set=is_training_set,
+                    global_sample_stride=global_sample_stride,
+                )
+                ds._set_return_images(True)
+                self.sub_datasets.append(ds)
 
         # --- processor & normalization ---
         self.concatenated = torch.utils.data.ConcatDataset(self.sub_datasets)
@@ -304,6 +330,22 @@ class MixedRobotVideoDataset(torch.utils.data.Dataset):
         context = payload["context"]
         context_mask = payload["mask"].bool()
         return context, context_mask
+
+
+def _get_best_side_camera(info_json_path):
+    import json
+    with open(info_json_path, "r") as f:
+        info = json.load(f)
+    ratios = {}
+    for cam_num in [1, 2, 3]:
+        key = f"side_cam_{cam_num}_occlusion_ratio"
+        if key in info:
+            ratios[cam_num] = info[key]
+    if not ratios:
+        return "observation.images.side_1"
+    priority = {1: 0, 3: 1, 2: 2}
+    best_cam = min(ratios.keys(), key=lambda c: (ratios[c], priority.get(c, 99)))
+    return f"observation.images.side_{best_cam}"
 
 
 def _resolve_dirs_from_txt(task_list_file: str, base_dir: str = "") -> List[str]:
